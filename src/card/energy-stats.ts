@@ -233,14 +233,24 @@ export async function fetchMeanSeries(
 }
 
 
-//Project a change series onto the unified-store bucket grid as average watts. For each store
-//bucket, sum the kWh of every source bucket whose start falls inside it, then average-power =
-//summed-kWh * 1000 / bucket-duration-hours. Store buckets are always >= the source period (the
-//slider caps at 12 / hour = 5 min, the source period floor), so each store bucket contains one or
-//more whole source buckets and the conversion is exact, not interpolated.
+//Project a change series onto the unified-store bucket grid as average watts, area-conservatively.
+//
+//Each source bucket carries an energy delta (kWh) over its own [startMs, endMs] span. We treat that
+//energy as uniform power across the span and REDISTRIBUTE it onto the store grid proportional to the
+//time each store cell overlaps the bucket, accumulating both the overlapped energy and the overlapped
+//duration per cell. A cell's average power is then `energy / covered-time`, dividing by the time that
+//actually carried data rather than by the nominal store step.
+//
+//This is what keeps the production curve smooth. The naive version (floor each bucket's start into one
+//store cell, sum, divide by the fixed step) spikes whenever the source 5-minute grid does not line up
+//with the store grid: a straddling bucket lands wholly in one cell, so adjacent cells capture one, two
+//or three source deltas each over the same denominator and the curve saw-tooths. It also misreads a
+//coarse / sparse meter, where a cell that only caught part of its interval got divided by the full
+//step and read low. Pro-rating by real overlap removes both: the denominator is always the time the
+//cell genuinely covered, independent of grid phase or display cadence.
 //
 //Buckets with no source data stay null; the caller interpolates the past half so the curve stays
-//continuous. Future buckets (start >= nowMs) stay null so the forecast series owns the future.
+//continuous. Anything past nowMs is clamped off so the forecast series owns the future.
 export function changeSeriesToWatts(
     buckets:      ChangeBucket[] | null,
     storeStartMs: number,
@@ -251,24 +261,43 @@ export function changeSeriesToWatts(
 {
     const out = new Array<number | null>(bucketsTotal).fill(null);
     if (!buckets || buckets.length === 0) { return out; }
-    const sums = new Array<number>(bucketsTotal).fill(0);
-    const hit  = new Array<boolean>(bucketsTotal).fill(false);
+    //Per-cell accumulators: kWh that overlapped the cell, and the ms of that overlap. Average power is
+    //the ratio, so the divisor tracks real coverage instead of the nominal step.
+    const kwhAcc = new Array<number>(bucketsTotal).fill(0);
+    const msAcc  = new Array<number>(bucketsTotal).fill(0);
     for (const b of buckets)
     {
-        if (b.startMs < storeStartMs || b.startMs >= nowMs) { continue; }
-        const idx = Math.floor((b.startMs - storeStartMs) / stepMs);
-        if (idx < 0 || idx >= bucketsTotal) { continue; }
-        sums[idx] += b.kwh;
-        hit[idx]   = true;
+        const span = b.endMs - b.startMs;
+        if (span <= 0) { continue; }
+        //Clamp the bucket to the store window and to "now" so future energy never bleeds into the
+        //past series the forecast owns.
+        const bStart = Math.max(b.startMs, storeStartMs);
+        const bEnd   = Math.min(b.endMs, nowMs);
+        if (bEnd <= bStart) { continue; }
+        //kWh per ms is constant across the source bucket; multiply by each cell overlap to split it.
+        const kwhPerMs = b.kwh / span;
+        let cellLo = Math.floor((bStart - storeStartMs) / stepMs);
+        let cellHi = Math.floor((bEnd - 1 - storeStartMs) / stepMs);
+        if (cellHi < 0) { continue; }
+        if (cellLo < 0) { cellLo = 0; }
+        if (cellHi >= bucketsTotal) { cellHi = bucketsTotal - 1; }
+        for (let i = cellLo; i <= cellHi; i++)
+        {
+            const cellStart = storeStartMs + i * stepMs;
+            const cellEnd   = cellStart + stepMs;
+            const ov = Math.min(bEnd, cellEnd) - Math.max(bStart, cellStart);
+            if (ov <= 0) { continue; }
+            //Negative net (battery discharge, or a meter the recorder reports as a small negative
+            //change) is preserved; the caller decides whether to floor it. Production / grid floor at
+            //zero downstream, battery keeps the sign.
+            kwhAcc[i] += kwhPerMs * ov;
+            msAcc[i]  += ov;
+        }
     }
-    const stepH = stepMs / HOUR_MS;
     for (let i = 0; i < bucketsTotal; i++)
     {
-        if (!hit[i]) { continue; }
-        //Negative net (battery discharge bucket, or a meter that the recorder reports as a small
-        //negative change) is preserved here, the caller decides whether to floor it; production /
-        //grid floor at zero, battery keeps the sign.
-        out[i] = (sums[i] * 1000) / stepH;
+        if (msAcc[i] <= 0) { continue; }
+        out[i] = (kwhAcc[i] * 1000) / (msAcc[i] / HOUR_MS);
     }
     return out;
 }

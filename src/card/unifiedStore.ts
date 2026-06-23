@@ -182,6 +182,61 @@ function interpolateNullGaps(arr: (number | null)[]): void
 }
 
 
+//Effective meter report interval, expressed as a count of STORE buckets, used to size the production
+//smoothing window. A fine meter (Shelly / P1 / Victron: counter advances every few seconds, so nearly
+//every 5-minute source bucket carries energy) reports at the source period and needs no smoothing. A
+//coarse meter (SolarEdge: counter only advances every 15 min, so the recorder lands the whole delta in
+//one 5-minute bucket and zeroes the rest) reports at a multiple of the source period; when the display
+//cadence is finer than that interval the chart shows the lone delta as a 3x spike with zeros either
+//side. We measure the interval from the MEDIAN gap between consecutive energy-carrying buckets, which is
+//robust to the long overnight gaps (a handful of huge outliers that never move the median) and to a
+//bursty inverter. Returns 1 (no smoothing) for a fine meter, too-short a series to judge, or when the
+//interval is already <= one store bucket (the rebinning in changeSeriesToWatts has already handled it).
+function coarseSmoothingBuckets(buckets: ChangeBucket[] | null, stepMs: number): number
+{
+    if (!buckets || buckets.length < 8) { return 1; }
+    const starts: number[] = [];
+    for (const b of buckets)
+    {
+        if (Math.abs(b.kwh) > 0) { starts.push(b.startMs); }
+    }
+    if (starts.length < 5) { return 1; }
+    starts.sort((a, b) => a - b);
+    const gaps: number[] = [];
+    for (let i = 1; i < starts.length; i++) { gaps.push(starts[i] - starts[i - 1]); }
+    gaps.sort((a, b) => a - b);
+    const medianGapMs = gaps[Math.floor(gaps.length / 2)];
+    const k = Math.round(medianGapMs / stepMs);
+    if (k < 2)  { return 1; }
+    if (k > 12) { return 12; }   //clamp: never blur more than an hour at the 5-min floor cadence
+    return k;
+}
+
+//Centered moving average over arr[0 .. end), skipping nulls in the window. Smooths the coarse-meter
+//spike train into the true average-power curve; a fine meter passes k = 1 and this is a no-op. Reads
+//from a snapshot so each output sample averages the ORIGINAL neighbours, not already-smoothed ones.
+function centeredMovingAverageInPlace(arr: (number | null)[], k: number, end: number): void
+{
+    if (k < 2 || end <= 0) { return; }
+    const half = Math.floor(k / 2);
+    const src  = arr.slice(0, end);
+    for (let i = 0; i < end; i++)
+    {
+        let sum = 0;
+        let cnt = 0;
+        for (let j = i - half; j <= i + half; j++)
+        {
+            if (j < 0 || j >= end) { continue; }
+            const v = src[j];
+            if (v === null) { continue; }
+            sum += v;
+            cnt += 1;
+        }
+        if (cnt > 0) { arr[i] = sum / cnt; }
+    }
+}
+
+
 //Midnight (local time) of the J-2 day. Used as the store origin so every per-day slice lines up on
 //calendar day boundaries.
 function storeOriginMs(): number
@@ -260,10 +315,12 @@ function buildCloud(host: UnifiedStoreHost, storeStartMs: number, storeEndMs: nu
 //(kWh * 1000 / bucket-hours). No client-side counter differentiation, no unit-string classification,
 //so a 15-minute SolarEdge counter or a daily-reset meter is handled natively by the recorder.
 //
-//Store buckets are always >= the 5-minute source period (the data-interval control caps at 12 / hour
-//= 5 min), so each store bucket aggregates one or more whole source buckets and the conversion is
-//exact. Past gaps between source buckets are linearly interpolated so the curve stays continuous;
-//future buckets stay null so the forecast series owns the future half.
+//changeSeriesToWatts redistributes each source bucket's energy onto the store grid by real time
+//overlap and divides by the time actually covered, so the curve no longer saw-tooths when the source
+//5-minute grid and the store grid fall out of phase (the old "floor the start into one cell, divide by
+//the nominal step" path spiked on every misaligned or sparse bucket). Past gaps between source buckets
+//are linearly interpolated so the curve stays continuous; future buckets stay null so the forecast
+//series owns the future half.
 function buildProduction(host: UnifiedStoreHost, _storeStartMs: number, _storeEndMs: number, nowMs: number, p: CadenceParams): (number | null)[]
 {
     const out = changeSeriesToWatts(host._pvChangeSeries, _storeStartMs, p.stepMs, p.bucketsTotal, nowMs);
@@ -279,6 +336,12 @@ function buildProduction(host: UnifiedStoreHost, _storeStartMs: number, _storeEn
     {
         const pastSlice = out.slice(0, pastEnd);
         interpolateNullGaps(pastSlice);
+        //Coarse-meter de-spike: when the meter reports less often than the display cadence its delta
+        //lands as a lone spike with zeros either side; a centered average sized to the meter's report
+        //interval collapses that train back to the true power curve. A fine meter passes k = 1 (no-op),
+        //so a high-resolution install keeps every real transient.
+        const k = coarseSmoothingBuckets(host._pvChangeSeries, p.stepMs);
+        centeredMovingAverageInPlace(pastSlice, k, pastEnd);
         for (let h = 0; h < pastEnd; h++) { out[h] = pastSlice[h]; }
     }
     return out;

@@ -128,6 +128,41 @@ export const editorStyles = css`
     .field-help a       { color: var(--primary-color, #03a9f4); text-decoration: none; }
     .field-help a:hover { text-decoration: underline; }
 
+    /*  Per-device bubble colour row: a native swatch next to either an "auto matches dashboard"
+        note or an Auto reset once the user has overridden the colour. */
+    .device-color-row
+    {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 6px;
+    }
+    .device-color-swatch
+    {
+        width: 34px;
+        height: 22px;
+        padding: 0;
+        border: 1px solid var(--divider-color, #c8c8c8);
+        border-radius: 6px;
+        background: none;
+        cursor: pointer;
+    }
+    .device-color-hint
+    {
+        font-size: 11px;
+        color: var(--secondary-text-color, #727272);
+    }
+    .device-color-auto
+    {
+        font-size: 11px;
+        color: var(--primary-color, #03a9f4);
+        background: none;
+        border: none;
+        padding: 0;
+        cursor: pointer;
+    }
+    .device-color-auto:hover { text-decoration: underline; }
+
     .hint
     {
         font-size: 11px;

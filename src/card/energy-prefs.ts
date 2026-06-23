@@ -43,6 +43,13 @@ export interface EnergyDefaults
     /// positive = import" convention). Consumers (refreshBattery, refreshGrid) flip the sign at sample time so the
     //downstream chips / leaders / scrub buffers see the canonical convention.
     invertedRateEntities:   string[];
+    //Individual-device entries from the HA Energy dashboard's "Monitor individual devices" section. Each entry carries
+    //the cumulative kWh sensor (`statConsumption`, also the stable per-device identity key), an optional display name,
+    //and an optional `includedInStat` parent link (references another device's `statConsumption` when this device's
+    //consumption is already counted inside that parent's measurement). The device-bubble subsystem (devices.ts) resolves
+    //a live-power sibling sensor per device and builds the tree from `includedInStat`. Empty on installs that have no
+    //individual devices configured.
+    deviceConsumption:      Array<{ statConsumption: string; name?: string; includedInStat?: string; statRate?: string }>;
 }
 
 
@@ -58,6 +65,7 @@ export const EMPTY_ENERGY_DEFAULTS: EnergyDefaults =
     batteryStatEnergyTos:   [],
     batteryStatSocs:        [],
     invertedRateEntities:   [],
+    deviceConsumption:      [],
 };
 
 
@@ -402,7 +410,8 @@ export async function refreshHaDailyTotals(host: HaDailyTotalsHost): Promise<voi
 //`stat_rate` on grid sources is the legacy slot still served by the official sankey card today; we read both so any
 //Energy dashboard config Helios encounters maps cleanly into our model.
 export function parseEnergyPrefs(prefs: {
-    energy_sources?: Array<Record<string, unknown>>;
+    energy_sources?:     Array<Record<string, unknown>>;
+    device_consumption?: Array<Record<string, unknown>>;
 }): EnergyDefaults
 {
     //Fresh literal rather than `{ ...EMPTY_ENERGY_DEFAULTS }` so the array fields are not aliased on the shared empty
@@ -420,6 +429,7 @@ export function parseEnergyPrefs(prefs: {
         batteryStatEnergyTos:   [],
         batteryStatSocs:        [],
         invertedRateEntities:   [],
+        deviceConsumption:      [],
     };
     const sources = Array.isArray(prefs?.energy_sources) ? prefs!.energy_sources! : [];
 
@@ -502,6 +512,32 @@ export function parseEnergyPrefs(prefs: {
             }
         }
     }
+
+    //Individual devices live in a sibling top-level array, not inside `energy_sources`. Each carries a cumulative kWh
+    //meter (`stat_consumption`) plus an optional display name and `included_in_stat` parent link. Keep every entry with
+    //a usable meter id, the tree builder downstream decides parentage and the resolver decides which ones actually
+    //surface a bubble (only those with a live-power sibling sensor).
+    const devices = Array.isArray(prefs?.device_consumption) ? prefs!.device_consumption! : [];
+    for (const dev of devices)
+    {
+        if (!dev || typeof dev !== 'object')
+        {
+            continue;
+        }
+        const statConsumption = pickFirstString(dev['stat_consumption']);
+        if (!statConsumption)
+        {
+            continue;
+        }
+        const name           = pickFirstString(dev['name']) ?? undefined;
+        const includedInStat = pickFirstString(dev['included_in_stat']) ?? undefined;
+        //HA Energy stores the device's own live-power sensor on the entry as `stat_rate` when one is configured. Prefer
+        //it over any registry sibling guess: it is the exact sensor the dashboard reads, and it is distinct per device
+        //(so two loads on one inverter no longer collide on a shared sibling).
+        const statRate       = pickFirstString(dev['stat_rate']) ?? undefined;
+        out.deviceConsumption.push({ statConsumption, name, includedInStat, statRate });
+    }
+
     return out;
 }
 

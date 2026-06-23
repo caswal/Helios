@@ -6,7 +6,10 @@ import
     type HeliosConfig,
     DEFAULT_SUN_COLOR_HEX,
     DEFAULT_PV_COLOR_HEX,
-    DEFAULT_LIDAR_VIEW_OPACITY
+    DEFAULT_LIDAR_VIEW_OPACITY,
+    DEFAULT_DEVICE_COLOR_HEX,
+    deviceColorForIndex,
+    showDeviceBubbles
 } from './helios-config';
 import { pickTranslations } from './i18n';
 import { heliosCardStyles } from './css/helios-card-css';
@@ -70,6 +73,7 @@ import { enterLidarView, exitLidarView, renderLidarViewOpacityPicker } from './c
 import type { CardMode } from './card/card-mode';
 import { renderLoadingBanner, renderWeatherRateLimitBanner, type LoadingPhaseId, type LoadingPhaseState } from './card/loading-tracker';
 import { refreshGrid, formatGridValue } from './card/grid';
+import { refreshDevices, layoutDeviceBubbles, type DeviceBubble } from './card/devices';
 import {
     subscribeEnergyPrefs,
     unsubscribeEnergyPrefs,
@@ -431,6 +435,10 @@ export class HeliosCard extends LitElement
     @state() _gridImportUnit:    string        = '';
     @state() _gridExportValue:   number | null = null;
     @state() _gridExportUnit:    string        = '';
+    //Per-device load bubbles, populated by refreshDevices() from the HA Energy dashboard's individual-device list. Each
+    //carries a resolved live-power entity, its current watts, and the tree parentage (`parentKey` / `depth`) used to fan
+    //the bubbles out beneath the home. Empty unless the user opts in via `show-device-bubbles`.
+    @state() _deviceBubbles:     DeviceBubble[] = [];
     //Recorder `change` series for the grid import / export energy meters: the canonical past-power
     //source for the unified store + scrub. Reset-corrected, unit-normalised kWh per 5-minute bucket,
     //the same metric the HA Energy dashboard consumes. Replaces the per-entity rolling slope buffers.
@@ -1303,6 +1311,7 @@ export class HeliosCard extends LitElement
         refreshPv(this);
         refreshBattery(this);
         refreshGrid(this);
+        refreshDevices(this);
         refreshSolarRadiation(this);
         //Background forecast refinements (per-orientation GTI, 60-day cloud + production history). These
         //are DEFERRED until the critical engine weather has landed (_chartSeries populated). At load
@@ -1664,20 +1673,19 @@ export class HeliosCard extends LitElement
         const batterySocText = showSocChip
             ? `${Math.round(activeBatterySoc!)} %`
             : '';
-        //Chip value uses HA's Energy Sources sign convention: discharge positive (the battery
-        //supplies power), charge negative (it consumes / stores). `activeBatteryPower` is the
-        //physical charge-positive net, so negate it for the displayed sign. The colour + leader flow
-        //below stay on the physical value so charging still reads pink + flows INTO the battery.
+        //Charge-positive convention end to end: a charging battery (gaining energy) reads POSITIVE, pink, with the flow
+        //bead travelling INTO the battery; discharging reads negative, teal, flowing to the house. `activeBatteryPower`
+        //already arrives charge-positive, refreshBattery derives the direction from the structural charge / discharge
+        //energy meters so any sensor-sign convention is auto-corrected upstream (and the scrub path is structurally
+        //signed too), so the chip, colour and bead all read off this one value with no further sign juggling here.
         const batteryPowerText = showPowerChip
-            ? formatBatteryPower(this.hass, -activeBatteryPower!, activeBatteryUnit)
+            ? formatBatteryPower(this.hass, activeBatteryPower!, activeBatteryUnit)
             : '';
 
-        //Charging / discharging direction drives the SVG arrow path direction on the PV↔Power
-        //leader, off the PHYSICAL sign (positive = charging). Charging: arrow flows PV → Power
-        //(energy moving INTO the battery), dashes at a speed proportional to |P| saturating at the
-        //same ~5 kW threshold as the PV leader. The dual-tone leader colour tracks the physical
-        //direction too (battery-in tint charging, battery-out tint discharging), independent of the
-        //HA-sign flip applied to the chip text above.
+        //Charging / discharging direction drives the leader colour AND the flow-bead travel direction, both off the
+        //charge-positive sign. Charging (> 0): pink, bead flows house → battery (energy moving INTO the battery).
+        //Discharging (< 0): teal, bead flows battery → house. Flow speed is proportional to |P|, saturating at the same
+        //~5 kW threshold as the PV leader.
         const batteryCharging = showPowerChip && (activeBatteryPower! > 0);
         const batteryLeaderColor = batteryCharging
             ? 'var(--energy-battery-in-color, #f06292)'
@@ -1816,6 +1824,65 @@ export class HeliosCard extends LitElement
             : proportionalBeadDur(importWattsAbs, GRID_BEAD_IMPORT_CAP_W);
         const gridExportBeadDur = exportWattsAbs < GRID_BEAD_IDLE_W ? null
             : proportionalBeadDur(exportWattsAbs, GRID_BEAD_EXPORT_CAP_W);
+
+        //Per-device load bubbles, laid out as a tidy tree beneath the home. Live-only: like the cloud / weather chips
+        //they read the instantaneous power sensor, so any scrub away from "now" hides them (the historical
+        //reconstruction the other chips do per-entity is out of scope here). Positions come from layoutDeviceBubbles()
+        //off the projected home anchor + the engine's cluster scale; refreshDevices() already filtered to visible,
+        //threshold-passing devices and wired the tree, so this is pure geometry.
+        const deviceScrubbing   = !this._isLiveMode && this._selectedTime !== null;
+        const showDeviceFan     = showDeviceBubbles(this.config)
+            && hasHomeCoords
+            && layout !== null
+            && !deviceScrubbing
+            && this._deviceBubbles.length > 0;
+        const deviceBubblePositions = showDeviceFan
+            ? layoutDeviceBubbles({ x: layout!.home.x, y: layout!.home.y }, layout!.homeScale, this._deviceBubbles)
+            : [];
+        //Per-bubble colour, matched to the HA Energy dashboard: an explicit config override wins, else HA's own
+        //`--graph-color-${index+1}` theme variable (read from this card's computed style so a themed dashboard stays in
+        //sync), else the default energy palette by device index. Read the computed style once per render.
+        const deviceComputed = showDeviceFan && typeof getComputedStyle === 'function' ? getComputedStyle(this) : null;
+        const deviceColorOf = (b: { color?: string; colorIndex: number }): string =>
+            b.color || deviceColorForIndex(b.colorIndex, deviceComputed) || DEFAULT_DEVICE_COLOR_HEX;
+        //L-shaped leader from a bubble UP to its parent (the home pill for roots, the parent bubble otherwise), in the
+        //same horizontal-leg + rounded-fillet + vertical-leg vocabulary as the battery / grid chips. The parent sits
+        //above the child in the tree, so the leg docks on the parent's bottom edge; a child directly under its parent
+        //(near-zero horizontal offset) collapses to a clean straight drop instead of a wasteful jog.
+        const DEVICE_PILL_DOCK_PX = 13;   //half the pill height: where a child's leader meets its parent bubble
+        const HOME_PILL_DOCK_PX   = 16;   //home pill radius: where a root's leader meets the home
+        const buildDeviceLeader = (b: { x: number; y: number; parentX: number; parentY: number; parentKey: string | null }): string =>
+        {
+            const cx = b.x, cy = b.y;
+            const tx = b.parentX;
+            const dock = b.parentKey === null ? HOME_PILL_DOCK_PX : DEVICE_PILL_DOCK_PX;
+            const dirV = b.parentY > cy ? 1 : -1;          //parent is normally above the child -> dirV = -1
+            const ey   = b.parentY - dirV * dock;          //dock on the parent's near (bottom) edge
+            //Straight vertical drop when the bubble is essentially under its parent: no fillet needed.
+            if (Math.abs(tx - cx) < 2)
+            {
+                return `M ${cx.toFixed(1)},${cy.toFixed(1)} L ${cx.toFixed(1)},${ey.toFixed(1)}`;
+            }
+            const dirH = tx > cx ? 1 : -1;
+            const NUDGE = 12;
+            const sx = cx + dirH * NUDGE;                  //start nudged horizontally toward the parent
+            const sy = cy;
+            const FILLET_R = 11;
+            const r = Math.min(FILLET_R, Math.abs(tx - sx) / 2, Math.abs(ey - sy) / 2);
+            const preX  = tx - dirH * r;
+            const postY = sy + dirV * r;
+            return `M ${sx.toFixed(1)},${sy.toFixed(1)} L ${preX.toFixed(1)},${sy.toFixed(1)} Q ${tx.toFixed(1)},${sy.toFixed(1)} ${tx.toFixed(1)},${postY.toFixed(1)} L ${tx.toFixed(1)},${ey.toFixed(1)}`;
+        };
+        //Bead cadence per bubble: faster pip the more the device draws. Same proportional law as the grid beads,
+        //saturating at a 3 kW residential-circuit reference so a big load reads visibly quicker than a small one.
+        const DEVICE_BEAD_CAP_W   = 3000;
+        const DEVICE_BEAD_MIN_S   = 1.4;
+        const DEVICE_BEAD_MAX_S   = 7.0;
+        const deviceBeadDur = (watts: number): number =>
+        {
+            const w = Math.max(Math.abs(watts), 1);
+            return Math.min(DEVICE_BEAD_MAX_S, Math.max(DEVICE_BEAD_MIN_S, DEVICE_BEAD_MIN_S * DEVICE_BEAD_CAP_W / w));
+        };
 
         //Solar-arc overlay, sun trajectory across the sky, sun's
         //current position, and incidence ray to the home. All
@@ -2361,9 +2428,15 @@ export class HeliosCard extends LitElement
                                     r="3"
                                     style="fill:${batteryLeaderColor}"
                                 >
+                                    <!--  powerArrowPath runs chip(battery) -> home(house). The default
+                                          traversal is the discharge direction (battery -> house); for
+                                          charging we reverse it with keyPoints 1;0 so the bead travels
+                                          house -> battery (energy INTO the battery). -->
                                     <animateMotion
                                         dur="${batteryFlowDuration}s"
                                         repeatCount="indefinite"
+                                        keyPoints="${batteryCharging ? '1;0' : '0;1'}"
+                                        keyTimes="0;1"
                                         path="${powerArrowPath}"
                                     ></animateMotion>
                                 </circle>
@@ -2446,6 +2519,46 @@ export class HeliosCard extends LitElement
                         <ha-icon icon="mdi:transmission-tower-import"></ha-icon>
                         <span>${formatGridValue(gridExportDisplayWatts, gridExportDisplayUnit)}</span>
                     </div>
+                ` : nothing}
+
+                <!--  Per-device load bubbles. The home node breaks down
+                      into one pill per individual device (HA Energy
+                      "Monitor individual devices"), laid out as a tidy
+                      tree beneath the home and tied to their tree parent
+                      (or the home pill) by an L-shaped leader with a
+                      rounded fillet and a flow bead, same vocabulary as
+                      the grid / battery chips. The bead travels parent ->
+                      device (energy into the load) at a speed set by the
+                      device's live watts. Each pill shows the device name
+                      + its live watts. Live-only: hidden whenever the
+                      timeline is scrubbed off "now".                     -->
+                ${showDeviceFan ? html`
+                    <svg class="device-bubble-svg">
+                        ${deviceBubblePositions.map(b => {
+                            const path  = buildDeviceLeader(b);
+                            const dur   = deviceBeadDur(b.watts);
+                            const color = deviceColorOf(b);
+                            return svg`
+                                <path class="device-bubble-leader-line" style="stroke:${color}" d="${path}" />
+                                <circle class="device-bubble-leader-bead" style="fill:${color}" r="2.5">
+                                    <animateMotion dur="${dur.toFixed(2)}s" repeatCount="indefinite"
+                                                   keyPoints="1;0" keyTimes="0;1"
+                                                   path="${path}" />
+                                </circle>
+                            `;
+                        })}
+                    </svg>
+                    ${deviceBubblePositions.map(b => html`
+                        <div
+                            class="device-bubble-label"
+                            style="left:${b.x}px; top:${b.y}px; --device-bubble-color:${deviceColorOf(b)}"
+                            title="${b.name}"
+                        >
+                            <ha-icon icon="mdi:power-plug"></ha-icon>
+                            <span class="device-bubble-name">${b.name}</span>
+                            <span>${formatGridValue(b.watts, 'W')}</span>
+                        </div>
+                    `)}
                 ` : nothing}
 
                 <!--  Solar arc, FAR-FRONT pass. Above-horizon

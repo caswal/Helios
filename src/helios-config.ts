@@ -226,6 +226,27 @@ export interface HeliosConfig
     //                           model-derived irradiance on the sun
     //                           chip and the live W/m² readouts.
     'solar-radiation-entity'?: unknown;
+    //Battery power sign correction. The card's convention is "positive = charging" (battery gaining energy reads
+    //positive, pink, with the flow bead travelling INTO the battery). Some HA Energy battery power sensors are wired the
+    //other way round (positive = discharging), which makes a charging battery read negative + teal + flowing to the
+    //house. Set this true to flip the sign of the battery power sensor so charging reads positive again. Only affects a
+    //`power_config.stat_rate` wiring; installs that derive power from the separate charge / discharge energy meters are
+    //already structurally signed and do not need it. Default false.
+    'battery-power-inverted'?: unknown;
+    //Per-device load bubbles. When `show-device-bubbles` is true the card breaks the single "home" node down into one
+    //bubble per individual device declared in the HA Energy dashboard's "Monitor individual devices" section, arranged
+    //as a tree beneath the home (children hang off their `included_in_stat` parent). A bubble only appears for a device
+    //whose live power can be resolved (a sibling `device_class: power` sensor on the same device, or a manual override),
+    //so the bubbles read live watts exactly like the grid / battery chips.
+    //  show-device-bubbles       : master enable. Default false.
+    //  device-bubble-threshold-w : auto-hide a bubble whose |watts| is below this. Default DEFAULT_DEVICE_BUBBLE_THRESHOLD_W.
+    //  device-bubbles            : optional per-device overrides, keyed by the device's energy `stat_consumption`
+    //                              entity. Each entry: { entity, name?, power-entity?, hidden? }. `power-entity` pins the
+    //                              live-power sensor when auto-resolution can't find it; `hidden` force-hides a device
+    //                              the user doesn't want on the map; `name` overrides the displayed label.
+    'show-device-bubbles'?:       unknown;
+    'device-bubble-threshold-w'?: unknown;
+    'device-bubbles'?:            unknown;
     //LiDAR View overlay. When the user clicks the LiDAR View button
     //in the top-right of the card, the regular map UI fades out and
     //the raster is painted as a wireframe + filled cells coloured
@@ -281,6 +302,10 @@ export const DEFAULT_BATTERY_OUT_COLOR_HEX: string = '#4db6ac';  //--energy-batt
 //dashboard.
 export const DEFAULT_GRID_IMPORT_COLOR_HEX: string = '#488fc2';  //--energy-grid-consumption-color
 export const DEFAULT_GRID_EXPORT_COLOR_HEX: string = '#8353d1';  //--energy-grid-return-color
+//Per-device load bubbles read the HA Energy "device consumption" grey so they sit visually below the production /
+//grid / battery identities (consumption is the residual the other nodes feed), matching the neutral tone HA uses for
+//the individual-device rows in the Energy dashboard's usage breakdown.
+export const DEFAULT_DEVICE_COLOR_HEX: string = '#9e9e9e';  //--energy-non-fossil-color neutral / device-consumption grey
 
 
 //Single source of truth for the on-screen display radius across the three rendering layers:
@@ -349,6 +374,97 @@ export function displayRadiusM(config: HeliosConfig | undefined): number
     if (r < MIN_DISPLAY_RADIUS_M) { return MIN_DISPLAY_RADIUS_M; }
     if (r > MAX_DISPLAY_RADIUS_M) { return MAX_DISPLAY_RADIUS_M; }
     return r;
+}
+
+
+//Per-device load bubble defaults + readers. The threshold floor is 5 W: below that almost everything is standby /
+//phantom load that would clutter the map with near-static bubbles, so devices under it auto-hide until they actually
+//switch on. A 0 threshold (show everything) is allowed; negatives clamp to 0.
+export const DEFAULT_DEVICE_BUBBLE_THRESHOLD_W = 5;
+
+//Master enable for the per-device load bubbles. Defaults OFF: the feature only lights up once the user opts in via the
+//editor toggle, so existing installs render exactly as before and the registry / power-sensor resolution work never
+//runs unless requested.
+export function showDeviceBubbles(config: HeliosConfig | undefined): boolean
+{
+    return config?.['show-device-bubbles'] === true;
+}
+
+//True when the user has flagged their battery power sensor as wired "positive = discharging", so the card flips the
+//sign back to its "positive = charging" convention. Default false (sensor already charge-positive).
+export function batteryPowerInverted(config: HeliosConfig | undefined): boolean
+{
+    return config?.['battery-power-inverted'] === true;
+}
+
+//Resolve the auto-hide power threshold in watts from `device-bubble-threshold-w`, clamped to >= 0, defaulting to
+//DEFAULT_DEVICE_BUBBLE_THRESHOLD_W for missing / invalid values. A bubble surfaces only while |watts| >= this.
+export function deviceBubbleThresholdW(config: HeliosConfig | undefined): number
+{
+    const raw = config?.['device-bubble-threshold-w'];
+    const n   = typeof raw === 'number' ? raw : typeof raw === 'string' ? parseFloat(raw) : NaN;
+    if (!Number.isFinite(n)) { return DEFAULT_DEVICE_BUBBLE_THRESHOLD_W; }
+    return n < 0 ? 0 : n;
+}
+
+
+//Fallback device-colour palette, used when the active theme does not define the `--graph-color-N` CSS variables HA's
+//energy graphs read. Mirrors the Home Assistant frontend's default graph palette + ordering so a Helios bubble lands
+//on the same colour HA's Energy dashboard (device graph / Sankey) gives that device by its position. Themes that DO set
+//`--graph-color-N` win at render time (read off the card's computed style), so a custom-themed dashboard stays matched.
+export const DEVICE_COLOR_PALETTE: string[] = [
+    '#44739e', '#984ea3', '#00d2d5', '#ff7f00', '#af8d00',
+    '#7f80cd', '#b3e900', '#c42e60', '#a65628', '#f781bf',
+    '#8dd3c7', '#bebada', '#fb8072', '#80b1d3', '#fdb462',
+    '#fccde5', '#bc80bd', '#ffed6f', '#c4eaff', '#cf8c00',
+];
+
+//Resolve the device colour for a device at list index `i`. Prefers the theme's `--graph-color-${i+1}` (HA's own graph
+//variable, read from a computed style the caller passes in) so a themed dashboard matches; falls back to the default
+//palette above, cycling for installs with more devices than palette entries.
+export function deviceColorForIndex(i: number, computed?: CSSStyleDeclaration | null): string
+{
+    if (computed)
+    {
+        const themed = computed.getPropertyValue(`--graph-color-${i + 1}`).trim();
+        if (themed !== '') { return themed; }
+    }
+    return DEVICE_COLOR_PALETTE[((i % DEVICE_COLOR_PALETTE.length) + DEVICE_COLOR_PALETTE.length) % DEVICE_COLOR_PALETTE.length];
+}
+
+
+//Per-device override entry as read off the `device-bubbles` config list. Every field is optional except `entity` (the
+//device's energy `stat_consumption` id, the stable identity key the bubble subsystem joins on).
+export interface DeviceBubbleOverride
+{
+    entity:        string;
+    name?:         string;
+    powerEntity?:  string;
+    hidden?:       boolean;
+    color?:        string;
+}
+
+//Parse the `device-bubbles` config list into a map keyed by the device's energy entity id. Tolerates the loose
+//`unknown` config surface: skips non-object rows and rows without a usable `entity`, coerces the optional fields.
+//Returns an empty map when the key is absent or holds no valid rows, so auto-resolution drives everything by default.
+export function deviceBubbleOverrides(config: HeliosConfig | undefined): Map<string, DeviceBubbleOverride>
+{
+    const out = new Map<string, DeviceBubbleOverride>();
+    const raw = config?.['device-bubbles'];
+    if (!Array.isArray(raw)) { return out; }
+    for (const row of raw)
+    {
+        if (!row || typeof row !== 'object') { continue; }
+        const r      = row as Record<string, unknown>;
+        const entity = typeof r['entity'] === 'string' ? r['entity'].trim() : '';
+        if (entity === '') { continue; }
+        const name        = typeof r['name'] === 'string' && r['name'].trim() !== '' ? r['name'].trim() : undefined;
+        const powerEntity = typeof r['power-entity'] === 'string' && r['power-entity'].trim() !== '' ? r['power-entity'].trim() : undefined;
+        const hidden      = r['hidden'] === true;
+        const color       = typeof r['color'] === 'string' && r['color'].trim() !== '' ? r['color'].trim() : undefined;
+        out.set(entity, { entity, name, powerEntity, hidden, color });
+    }
+    return out;
 }
 
 

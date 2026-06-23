@@ -247,6 +247,8 @@ export const heliosCardStyles = css`
     .grid-leader-svg,
     .grid-import-label,
     .grid-export-label,
+    .device-bubble-svg,
+    .device-bubble-label,
     .home-pill
     {
         transition: opacity 0.35s ease;
@@ -270,6 +272,8 @@ export const heliosCardStyles = css`
     ha-card.overlay-masked .grid-leader-svg,
     ha-card.overlay-masked .grid-import-label,
     ha-card.overlay-masked .grid-export-label,
+    ha-card.overlay-masked .device-bubble-svg,
+    ha-card.overlay-masked .device-bubble-label,
     ha-card.overlay-masked .home-pill
     {
         will-change: opacity;
@@ -296,7 +300,9 @@ export const heliosCardStyles = css`
     ha-card.overlay-masked .battery-pct-label,
     ha-card.overlay-masked .grid-leader-svg,
     ha-card.overlay-masked .grid-import-label,
-    ha-card.overlay-masked .grid-export-label
+    ha-card.overlay-masked .grid-export-label,
+    ha-card.overlay-masked .device-bubble-svg,
+    ha-card.overlay-masked .device-bubble-label
     {
         opacity: 0;
         pointer-events: none;
@@ -3055,6 +3061,74 @@ export const heliosCardStyles = css`
     }
     .grid-import-leader-bead { fill: var(--energy-grid-consumption-color, #488fc2); }
     .grid-export-leader-bead { fill: var(--energy-grid-return-color, #8353d1); }
+
+    /*  Per-device load bubbles. The home "breaks down" into one small pill
+        per individual device (HA Energy "Monitor individual devices"),
+        fanned out beneath the home and wired to their tree parent (or the
+        home pill) by a thin hairline. Slightly more compact than the
+        grid / battery chips so a fan of several reads without crowding the
+        cluster, and tinted in the neutral device-consumption grey. */
+    .device-bubble-svg
+    {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 5;
+    }
+    .device-bubble-leader-line
+    {
+        stroke: var(--device-bubble-color, #9e9e9e);
+        stroke-width: 1;
+        stroke-linecap: round;
+        fill: none;
+    }
+    .device-bubble-leader-bead
+    {
+        fill: var(--device-bubble-color, #9e9e9e);
+    }
+    .device-bubble-label
+    {
+        position: absolute;
+        transform: translate(-50%, -50%);
+        pointer-events: none;
+        z-index: 7;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        max-width: 120px;
+        box-sizing: border-box;
+        background: var(--card-background-color, #ffffff);
+        color: var(--primary-text-color, #212121);
+        border: 2px solid var(--device-bubble-color, #9e9e9e);
+        border-radius: 999px;
+        padding: 2px 8px;
+        font-size: var(--ha-font-size-xs, 11px);
+        font-weight: 600;
+        line-height: 1.2;
+        font-variant-numeric: tabular-nums;
+        box-shadow: 0 1px 3px var(--shadow-color);
+        white-space: nowrap;
+        text-rendering: geometricPrecision;
+        -webkit-font-smoothing: antialiased;
+    }
+    .device-bubble-label .device-bubble-name
+    {
+        max-width: 72px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        opacity: 0.85;
+        font-weight: 500;
+    }
+    .device-bubble-label ha-icon
+    {
+        --mdc-icon-size: 14px;
+        color: inherit;
+        display: inline-flex;
+        align-items: center;
+    }
 
     /*  PV → home leader. Vertical dashed line from the PV chip's
         bottom edge down to the home marker, painted in the configured

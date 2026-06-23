@@ -8,6 +8,7 @@ import { formatLocalisedNumber } from './format';
 import { pvNormalizeToWatts } from './pv';
 import { callWSWithTimeout, WsTimeoutError } from './ws-timeout';
 import type { EnergyDefaults } from './energy-prefs';
+import { batteryPowerInverted, type HeliosConfig } from '../helios-config';
 import { beginLoadingPhase, endLoadingPhase, type LoadingTrackerHost } from './loading-tracker';
 import { fetchChangeSeries, latestWattsFromChangeSeries, type ChangeBucket } from './energy-stats';
 
@@ -92,6 +93,7 @@ export function resolveBatteryEntities(defaults: EnergyDefaults): { powerEntity:
 export interface BatteryHost extends LoadingTrackerHost
 {
     readonly hass:       any;
+    readonly config:     HeliosConfig | undefined;
     readonly _timeRange: { start: Date; end: Date } | null;
     readonly _energyDefaults: EnergyDefaults;
 
@@ -195,17 +197,31 @@ export function refreshBattery(host: BatteryHost): void
             nextSoc = Math.max(0, Math.min(100, sum / count));
         }
     }
-    //Live battery power, convention "positive = charging".
-    //  - When the HA Energy battery sources declare a signed power sensor (`power_config.stat_rate`),
-    //    sum its state across banks, real-time, exactly like the HA Energy live tile. Per-bank sign
-    //    inversion is honoured via the `invertedRateEntities` set.
-    //  - Otherwise the net comes from the two SEPARATE directional energy meters: the latest charge
-    //    bucket (stat_energy_to) minus the latest discharge bucket (stat_energy_from). Because charge
-    //    and discharge are distinct meters, the sign is structural and charging is never lost, which
-    //    is the fix for the "battery charge stuck at 0 W" bug.
+    //Live battery power, normalised to the card's "positive = charging" convention.
+    //  - When the HA Energy battery source declares a signed power sensor (`power_config.stat_rate`), sum its live
+    //    state across banks for the MAGNITUDE, then take the DIRECTION from the two separate directional energy meters
+    //    (`stat_energy_to` = charge, `stat_energy_from` = discharge). Those meters are structurally unambiguous, so this
+    //    auto-corrects any sign convention: a sensor wired "positive = discharging" no longer shows charging inverted,
+    //    with no per-install configuration. The only cost is a <=5 min direction lag right at a charge<->discharge flip
+    //    (the meter's recorder bucket has to roll over); the magnitude stays live throughout. When the meters carry no
+    //    recent data (recorder disabled, brand-new install) we fall back to the sensor's own sign plus the manual
+    //    `battery-power-inverted` override.
+    //  - With no signed sensor at all, the net comes straight from the directional meters (charge bucket minus
+    //    discharge bucket), which is already structurally signed.
     let nextPower: number | null = null;
     let nextUnit:  string        = '';
     const rateEntities = host._energyDefaults.batteryStatRates;
+    const nowMs        = Date.now();
+    const chargeW      = latestWattsFromChangeSeries(host._batteryChargeChangeSeries, nowMs);
+    const dischargeW   = latestWattsFromChangeSeries(host._batteryDischargeChangeSeries, nowMs);
+    //Structural direction from the energy meters: +1 charging, -1 discharging, 0 when idle / no data.
+    const METER_MARGIN_W = 25;
+    let meterDir = 0;
+    if (chargeW !== null || dischargeW !== null)
+    {
+        const meterNet = Math.max(0, chargeW ?? 0) - Math.max(0, dischargeW ?? 0);
+        if (Math.abs(meterNet) >= METER_MARGIN_W) { meterDir = meterNet > 0 ? 1 : -1; }
+    }
     if (rateEntities.length > 0)
     {
         let sum = 0;
@@ -223,16 +239,22 @@ export function refreshBattery(host: BatteryHost): void
         }
         if (anyValid)
         {
-            nextPower = sum;
-            nextUnit  = 'W';
+            nextUnit = 'W';
+            if (meterDir !== 0)
+            {
+                //Live magnitude, structural sign -> charge-positive regardless of the sensor's own convention.
+                nextPower = meterDir * Math.abs(sum);
+            }
+            else
+            {
+                //Meters idle or unavailable: trust the sensor's sign, with the manual override as the escape hatch.
+                nextPower = batteryPowerInverted(host.config) ? -sum : sum;
+            }
         }
     }
     else if (host._energyDefaults.batteryStatEnergyTos.length > 0
           || host._energyDefaults.batteryStatEnergyFroms.length > 0)
     {
-        const nowMs     = Date.now();
-        const chargeW   = latestWattsFromChangeSeries(host._batteryChargeChangeSeries, nowMs);
-        const dischargeW = latestWattsFromChangeSeries(host._batteryDischargeChangeSeries, nowMs);
         if (chargeW !== null || dischargeW !== null)
         {
             nextPower = Math.max(0, chargeW ?? 0) - Math.max(0, dischargeW ?? 0);

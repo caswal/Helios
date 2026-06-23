@@ -4488,6 +4488,13 @@ export class HeliosEngine
         //polygon in a `<g transform="translate(home.x, home.y)">`
         //and animate the pulse by scaling around the origin.
         homeAnchorPoints:  string;
+        //Screen-density ramp (`_heliosScale()`) the chip cluster uses
+        //to spread on large canvases. Surfaced so the card can size the
+        //per-device load-bubble fan in lockstep with the production /
+        //grid / battery chips (the fan is laid out card-side in screen
+        //space from the `home` anchor, this is the only engine value it
+        //needs). 1.0 at standard Lovelace grid sizes.
+        homeScale:         number;
     } | null
     {
         if (!this.map)
@@ -4679,6 +4686,7 @@ export class HeliosEngine
             home:              { x: home.x,         y: clusterY     },
             homeRoof:          { x: home.x,         y: roofY        },
             homeAnchorPoints:  anchorPts.join(' '),
+            homeScale:         scale,
         };
     }
 

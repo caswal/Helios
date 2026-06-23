@@ -76,6 +76,10 @@ export interface LabelLayout
     //a polygon in the PV leader SVG; pulses with the bead arrival
     //by scaling around its centre (which is `home`).
     homeAnchorPoints:  string;
+    //Screen-density ramp the engine applies to the chip cluster. The
+    //per-device load-bubble fan is laid out card-side from `home` and
+    //sizes its radii by this so it spreads with the rest of the cluster.
+    homeScale:         number;
 }
 
 //One pair of arc samples mapped to a stroke-ready segment. The
@@ -181,6 +185,7 @@ function labelLayoutEq(a: LabelLayout | null, b: LabelLayout | null): boolean
         && pointEq(a.gridExportLabel,   b.gridExportLabel)
         && pointEq(a.ringEdge,          b.ringEdge)
         && pointEq(a.home,              b.home)
+        && nearlyEq(a.homeScale,        b.homeScale)
         //homeAnchorPoints is a long SVG points string; direct
         //equality against the previous string captures every
         //vertex delta the ground disc would render and is cheap

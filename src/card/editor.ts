@@ -14,7 +14,12 @@ import
     DEFAULT_DISPLAY_RADIUS_M,
     MIN_DISPLAY_RADIUS_M,
     MAX_DISPLAY_RADIUS_M,
+    DEFAULT_DEVICE_BUBBLE_THRESHOLD_W,
+    deviceBubbleOverrides,
+    deviceColorForIndex,
 } from '../helios-config';
+import { parseEnergyPrefs } from './energy-prefs';
+import { resolveDevicePowerEntity } from './devices';
 import { pickTranslations, type Translations } from '../i18n';
 
 
@@ -103,6 +108,11 @@ export class HeliosCardEditor extends LitElement
     //`_arrayAdd` adds the new index to this set; `_arrayRemove`
     //shifts the indices above the removed one down by 1.
     @state()                        private _openArrayIndices: Set<number> = new Set();
+    //Individual devices discovered from the HA Energy dashboard (`energy/get_prefs` -> `device_consumption`), fetched
+    //once when hass attaches. Drives the per-device show/hide list in the device-bubbles section. Empty until the fetch
+    //lands, or when the dashboard has no individual devices configured.
+    @state()                        private _discoveredDevices: Array<{ statConsumption: string; name?: string; statRate?: string }> = [];
+    private _devicesFetched = false;
     //Per-key debounce timers for slider inputs. Sliders fire @input
     //on every pixel of drag, so dispatching `config-changed` per
     //tick would cascade an updateConfig + full re-render through
@@ -225,6 +235,17 @@ export class HeliosCardEditor extends LitElement
     {
         super.connectedCallback();
         this._ensureEntityPicker();
+        this._fetchDevices();
+    }
+
+    //hass is set after connectedCallback in the HA editor host, so the first device fetch usually fires from here once
+    //the WS surface is attached. The `_devicesFetched` guard keeps it to a single call for the editor's lifetime.
+    protected updated(): void
+    {
+        if (!this._devicesFetched && this.hass?.callWS)
+        {
+            this._fetchDevices();
+        }
     }
 
     //ha-entity-picker is part of HA's lazy-loaded card-editor bundle. In a fresh tab, or in HA versions that don't pre-load it for custom cards, the
@@ -704,6 +725,83 @@ export class HeliosCardEditor extends LitElement
         return u === 'W/m²' || u === 'W/m2';
     };
 
+    //Filter for the per-device power-entity picker: a power sensor (device_class power, or a W/kW/MW unit on a sensor
+    //that didn't declare one). Used when auto-resolution can't find the device's live-power sibling and the user pins
+    //it by hand.
+    private _powerEntityFilter = (entity: any): boolean =>
+    {
+        if (!entity || !entity.attributes) { return false; }
+        if (entity.attributes.device_class === 'power') { return true; }
+        const u = String(entity.attributes.unit_of_measurement ?? '').trim().toLowerCase();
+        return u === 'w' || u === 'kw' || u === 'mw';
+    };
+
+    //Fetch the HA Energy dashboard's individual-device list once hass is available, so the device-bubbles section can
+    //list every device with a show/hide toggle. Reuses parseEnergyPrefs so the parsing matches the runtime exactly.
+    //Failures (RBAC, no dashboard) leave the list empty and the section shows its "no individual devices" hint.
+    private async _fetchDevices(): Promise<void>
+    {
+        if (this._devicesFetched || !this.hass?.callWS) { return; }
+        this._devicesFetched = true;
+        try
+        {
+            const prefs  = await this.hass.callWS({ type: 'energy/get_prefs' });
+            const parsed = parseEnergyPrefs(prefs);
+            this._discoveredDevices = parsed.deviceConsumption.map(d => ({ statConsumption: d.statConsumption, name: d.name, statRate: d.statRate }));
+        }
+        catch (_)
+        {
+            this._discoveredDevices = [];
+        }
+    }
+
+    //Read / write the `device-bubbles` per-device override list. Mutation reads the current map, applies one change, and
+    //re-serialises the whole list, dropping any entry that carries nothing worth persisting (no name, no power-entity,
+    //not hidden) so the YAML stays minimal. Keys are hyphenated to match the public schema.
+    private _mutateDevice(entity: string, mut: (o: { name?: string; powerEntity?: string; hidden: boolean; color?: string }) => void): void
+    {
+        const map      = deviceBubbleOverrides(this._cfg);
+        const existing = map.get(entity);
+        const o = { name: existing?.name, powerEntity: existing?.powerEntity, hidden: existing?.hidden === true, color: existing?.color };
+        mut(o);
+        map.set(entity, { entity, name: o.name, powerEntity: o.powerEntity, hidden: o.hidden, color: o.color });
+
+        const list: Record<string, unknown>[] = [];
+        for (const ov of map.values())
+        {
+            const hasName  = !!ov.name;
+            const hasPower = !!ov.powerEntity;
+            const hasColor = !!ov.color;
+            if (!hasName && !hasPower && !hasColor && ov.hidden !== true) { continue; }
+            const row: Record<string, unknown> = { entity: ov.entity };
+            if (hasName)  { row['name']         = ov.name; }
+            if (hasPower) { row['power-entity'] = ov.powerEntity; }
+            if (hasColor) { row['color']        = ov.color; }
+            if (ov.hidden === true) { row['hidden'] = true; }
+            list.push(row);
+        }
+        const next = { ...this._cfg } as Record<string, unknown>;
+        if (list.length === 0) { delete next['device-bubbles']; }
+        else                   { next['device-bubbles'] = list; }
+        this.dispatchEvent(new CustomEvent('config-changed', { detail: { config: next as HeliosConfig } }));
+        this._cfg = next as HeliosConfig;
+    }
+
+    private _setDeviceHidden(entity: string, hidden: boolean): void
+    {
+        this._mutateDevice(entity, o => { o.hidden = hidden; });
+    }
+    private _setDevicePowerEntity(entity: string, value: string): void
+    {
+        const v = (value ?? '').trim();
+        this._mutateDevice(entity, o => { o.powerEntity = v === '' ? undefined : v; });
+    }
+    private _setDeviceColor(entity: string, value: string | undefined): void
+    {
+        const v = (value ?? '').trim();
+        this._mutateDevice(entity, o => { o.color = v === '' ? undefined : v; });
+    }
+
     //Multi-entity grid editor: each slot (import / export) accepts a
     //list of entities, same UX as the PV-array / battery-bank lists
     //above but trimmed to a single field per entry. The slot's value
@@ -962,6 +1060,22 @@ export class HeliosCardEditor extends LitElement
                     ` : nothing}
                 </div>
                 <div class="field-help">${t.editor.solarRadiationEntityHelp}</div>
+                <div class="field">
+                    <span class="label">Battery power inverted</span>
+                    <div class="segmented-toggle">
+                        <button
+                            type="button"
+                            class="seg-option ${c['battery-power-inverted'] === true ? 'active' : ''}"
+                            @click="${() => this._update('battery-power-inverted', true)}"
+                        >${t.editor.autoRotateOn}</button>
+                        <button
+                            type="button"
+                            class="seg-option ${c['battery-power-inverted'] !== true ? 'active' : ''}"
+                            @click="${() => this._update('battery-power-inverted', false)}"
+                        >${t.editor.autoRotateOff}</button>
+                    </div>
+                </div>
+                <div class="field-help">Charging direction is auto-detected from your battery's charge / discharge energy meters, so you normally don't need this. Only turn it on as a fallback if those meters have no recorder history and the battery still shows charging the wrong way (negative / teal / flowing to the house).</div>
                 ${(() => {
                     const arrays   = this._readPvArrays();
                     const sharesSum = this._arraySharesSum(arrays);
@@ -1114,6 +1228,106 @@ export class HeliosCardEditor extends LitElement
 
                 </details>
 
+
+                <details class="advanced-section" ?open="${this._openSection === 'devices'}" @toggle="${(e: Event) => this._onSectionToggle('devices', e)}">
+                    <summary class="section-title section-title-collapse"><ha-icon class="section-icon" icon="mdi:power-plug"></ha-icon>Device bubbles</summary>
+                    <div class="hint">Break the home node down into one live bubble per individual device from the HA Energy dashboard's "Monitor individual devices" section. A bubble only appears for a device whose live power can be resolved (a power sensor on the same device, or one you pin below). Devices nest under their "included in" parent.</div>
+                    <div class="field">
+                        <span class="label">Show device bubbles</span>
+                        <div class="segmented-toggle">
+                            <button
+                                type="button"
+                                class="seg-option ${c['show-device-bubbles'] === true ? 'active' : ''}"
+                                @click="${() => this._update('show-device-bubbles', true)}"
+                            >${t.editor.autoRotateOn}</button>
+                            <button
+                                type="button"
+                                class="seg-option ${c['show-device-bubbles'] !== true ? 'active' : ''}"
+                                @click="${() => this._update('show-device-bubbles', false)}"
+                            >${t.editor.autoRotateOff}</button>
+                        </div>
+                    </div>
+                    <label class="field">
+                        <span class="label">Hide below (W)</span>
+                        <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            placeholder="${String(DEFAULT_DEVICE_BUBBLE_THRESHOLD_W)}"
+                            .value="${c['device-bubble-threshold-w'] != null ? String(c['device-bubble-threshold-w']) : ''}"
+                            @change="${(e: Event) => this._numField('device-bubble-threshold-w', e)}"
+                        />
+                    </label>
+                    <div class="field-help">A device whose live power is below this auto-hides until it switches on. Default ${String(DEFAULT_DEVICE_BUBBLE_THRESHOLD_W)} W.</div>
+                    ${(() => {
+                        const ovMap = deviceBubbleOverrides(this._cfg);
+                        if (this._discoveredDevices.length === 0)
+                        {
+                            return html`<div class="hint">No individual devices found in the HA Energy dashboard. Add some under Settings → Dashboards → Energy → "Monitor individual devices", then reopen this editor.</div>`;
+                        }
+                        return html`
+                            <div class="hint">Toggle which devices appear. Each one auto-detects its live-power sensor and takes the same colour the HA Energy dashboard gives it; only devices where the sensor can't be found need you to pick one, and you can override the colour per device.</div>
+                            ${this._discoveredDevices.map((dev, i) => {
+                                const ov     = ovMap.get(dev.statConsumption);
+                                const hidden = ov?.hidden === true;
+                                const label  = ov?.name || dev.name || dev.statConsumption;
+                                //Colour shown in the swatch: the explicit override, else the auto colour HA would assign
+                                //this device by its list index (theme `--graph-color-N` -> default palette).
+                                const autoColor = deviceColorForIndex(i, typeof getComputedStyle === 'function' ? getComputedStyle(this) : null);
+                                const swatch    = ov?.color || autoColor;
+                                //What the card would auto-detect (ignoring any pin), and what's actually backing the bubble.
+                                const auto    = resolveDevicePowerEntity(this.hass, dev.statConsumption, undefined, dev.name, dev.statRate);
+                                const pinned  = ov?.powerEntity;
+                                //Show the picker only when there's nothing to auto-detect, or the user has pinned an
+                                //override (so they can change / clear it). A cleanly auto-resolved device just shows status.
+                                const showPicker = !auto || !!pinned;
+                                return html`
+                                    <div class="field field-block">
+                                        <span class="label">${label}</span>
+                                        <div class="segmented-toggle">
+                                            <button
+                                                type="button"
+                                                class="seg-option ${!hidden ? 'active' : ''}"
+                                                @click="${() => this._setDeviceHidden(dev.statConsumption, false)}"
+                                            >Show</button>
+                                            <button
+                                                type="button"
+                                                class="seg-option ${hidden ? 'active' : ''}"
+                                                @click="${() => this._setDeviceHidden(dev.statConsumption, true)}"
+                                            >Hide</button>
+                                        </div>
+                                        <div class="device-color-row">
+                                            <input
+                                                type="color"
+                                                class="device-color-swatch"
+                                                .value="${swatch}"
+                                                @change="${(e: Event) => this._setDeviceColor(dev.statConsumption, (e.target as HTMLInputElement).value)}"
+                                            />
+                                            ${ov?.color
+                                                ? html`<button type="button" class="device-color-auto" @click="${() => this._setDeviceColor(dev.statConsumption, undefined)}">Auto</button>`
+                                                : html`<span class="device-color-hint">auto (matches dashboard)</span>`}
+                                        </div>
+                                        ${pinned
+                                            ? html`<div class="field-help">Power sensor pinned: <code>${pinned}</code></div>`
+                                            : auto
+                                                ? html`<div class="field-help">Power sensor: <code>${auto}</code> (auto)</div>`
+                                                : html`<div class="field-help">No power sensor auto-detected — pick one to show this device.</div>`}
+                                        ${showPicker && this._pickerReady ? html`
+                                            <ha-entity-picker
+                                                allow-custom-entity
+                                                .hass="${this.hass}"
+                                                .value="${pinned ?? ''}"
+                                                .includeDomains="${['sensor']}"
+                                                .entityFilter="${this._powerEntityFilter}"
+                                                @value-changed="${(e: CustomEvent) => this._setDevicePowerEntity(dev.statConsumption, e.detail.value ?? '')}"
+                                            ></ha-entity-picker>
+                                        ` : nothing}
+                                    </div>
+                                `;
+                            })}
+                        `;
+                    })()}
+                </details>
 
                 <details class="advanced-section" ?open="${this._openSection === 'lidar'}" @toggle="${(e: Event) => this._onSectionToggle('lidar', e)}">
                     <summary class="section-title section-title-collapse"><ha-icon class="section-icon" icon="mdi:cube-scan"></ha-icon>${t.editor.localLidarSection}</summary>
